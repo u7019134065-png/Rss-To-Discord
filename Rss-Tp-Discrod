@@ -1,0 +1,177 @@
+#!/usr/bin/env python3
+"""
+rss_to_discord.py
+Простой RSS -> Discord webhook пересыльщик с дедупликацией в sqlite.
+
+Требования:
+pip install feedparser requests
+
+Запуск:
+python3 rss_to_discord.py
+"""
+import time
+import sqlite3
+import feedparser
+import requests
+import traceback
+from datetime import datetime, timezone
+
+# ========== НАСТРОЙКИ (измените) ==========
+WEBHOOK_URL = "https://discord.com/api/webhooks/XXX/YYY"   # <- сюда ваш webhook
+RSS_URL = "https://rss.app/feeds/ovnVPgCa3GSaK6Tm.xml"                  # <- сюда ваш RSS
+POLL_INTERVAL = 60  # интервал опроса в секундах (например 60)
+DB_PATH = "posted_items.db"
+MAX_EMBED_DESCRIPTION = 1800  # Discord embed description limit ~4096, но лучше короче
+# ===========================================
+
+def init_db(path):
+    conn = sqlite3.connect(path)
+    cur = conn.cursor()
+    cur.execute("""
+        CREATE TABLE IF NOT EXISTS posts(
+            id TEXT PRIMARY KEY,
+            title TEXT,
+            url TEXT,
+            published TEXT
+        )
+    """)
+    conn.commit()
+    return conn
+
+def already_posted(conn, id_):
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM posts WHERE id = ?", (id_,))
+    return cur.fetchone() is not None
+
+def mark_posted(conn, id_, title, url, published):
+    cur = conn.cursor()
+    cur.execute("INSERT OR IGNORE INTO posts(id, title, url, published) VALUES(?,?,?,?)",
+                (id_, title, url, published))
+    conn.commit()
+
+def make_embed(entry):
+    title = entry.get("title", "No title")
+    link = entry.get("link", "")
+    summary = entry.get("summary", "") or entry.get("description", "")
+    if summary:
+        # strip HTML tags roughly (simple) and trim
+        import re
+        text = re.sub('<[^<]+?>', '', summary)
+        text = text.strip()
+        if len(text) > MAX_EMBED_DESCRIPTION:
+            text = text[:MAX_EMBED_DESCRIPTION-3] + "..."
+    else:
+        text = ""
+
+    # try to get published time
+    published_iso = None
+    if entry.get("published_parsed"):
+        dt = datetime.fromtimestamp(time.mktime(entry.published_parsed), tz=timezone.utc)
+        published_iso = dt.isoformat()
+    elif entry.get("published"):
+        published_iso = entry.get("published")
+
+    embed = {
+        "title": title,
+        "url": link,
+        "description": text,
+    }
+    if published_iso:
+        embed["timestamp"] = published_iso
+
+    # image heuristics: media_content, media_thumbnail, enclosure
+    image_url = None
+    if entry.get("media_content"):
+        mc = entry.get("media_content")
+        if isinstance(mc, list) and mc:
+            image_url = mc[0].get("url")
+        elif isinstance(mc, dict):
+            image_url = mc.get("url")
+    if not image_url and entry.get("media_thumbnail"):
+        mt = entry.get("media_thumbnail")
+        if isinstance(mt, list) and mt:
+            image_url = mt[0].get("url")
+        elif isinstance(mt, dict):
+            image_url = mt.get("url")
+    if not image_url and entry.get("enclosures"):
+        enc = entry.get("enclosures")
+        if isinstance(enc, list) and enc:
+            # choose first image-like enclosure
+            for e in enc:
+                url = e.get("href") or e.get("url")
+                if url and any(ext in url.lower() for ext in (".jpg", ".jpeg", ".png", ".gif", ".webp")):
+                    image_url = url
+                    break
+
+    if image_url:
+        embed["image"] = {"url": image_url}
+
+    return embed
+
+def post_to_discord(webhook, entry):
+    embed = make_embed(entry)
+    payload = {"embeds": [embed]}
+    headers = {"Content-Type": "application/json"}
+    r = requests.post(webhook, json=payload, headers=headers, timeout=15)
+    r.raise_for_status()
+    return r
+
+def get_entry_id(entry):
+    # разные фиды по-разному дают идентификатор
+    for key in ("id", "guid", "link"):
+        val = entry.get(key)
+        if val:
+            return str(val)
+    # fallback: составим из title+published
+    return (entry.get("title","") + "|" + entry.get("published","") + "|" + entry.get("link","")).strip()
+
+def main():
+    conn = init_db(DB_PATH)
+    print("RSS -> Discord webhook started.")
+    print("WEBHOOK:", WEBHOOK_URL)
+    print("RSS:", RSS_URL)
+    while True:
+        try:
+            feed = feedparser.parse(RSS_URL)
+            if feed.bozo:
+                # bozo означает проблемы с парсером (ошибка формата и т.п.)
+                print("Warning: feed parser had problems:", getattr(feed, "bozo_exception", ""))
+            entries = feed.entries or []
+            # сортировать по опубликованным — старые сначала
+            try:
+                entries.sort(key=lambda e: e.get("published_parsed") or time.gmtime(0))
+            except Exception:
+                pass
+
+            for entry in entries:
+                eid = get_entry_id(entry)
+                if not eid:
+                    continue
+                if already_posted(conn, eid):
+                    continue
+                try:
+                    post_to_discord(WEBHOOK_URL, entry)
+                    title = entry.get("title","")
+                    url = entry.get("link","")
+                    published = entry.get("published","")
+                    mark_posted(conn, eid, title, url, published)
+                    print(f"[{datetime.utcnow().isoformat()}] Posted: {title} -> {url}")
+                    # небольшой перерыв между постами, чтобы не бить API пачкой
+                    time.sleep(1)
+                except Exception as e:
+                    print("Error posting entry:", e)
+                    traceback.print_exc()
+
+        except Exception as e:
+            print("Main loop error:", e)
+            traceback.print_exc()
+
+        # пауза перед следующим опросом
+        try:
+            time.sleep(POLL_INTERVAL)
+        except KeyboardInterrupt:
+            print("Interrupted, exiting.")
+            break
+
+if __name__ == "__main__":
+    main()
