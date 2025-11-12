@@ -17,7 +17,7 @@ import traceback
 from datetime import datetime, timezone
 
 # ========== НАСТРОЙКИ (измените) ==========
-WEBHOOK_URL = "https://discord.com/api/webhooks/XXX/YYY"   # <- сюда ваш webhook
+WEBHOOK_URL = "https://canary.discord.com/api/webhooks/1437888534148153406/IvWJxGBFFY3DBePqxZ5HBiYmzXmeM9a6CAk3b9ZX-7CJdgzpCd5WLNoXRQag-Y7id-tH"   # <- сюда ваш webhook
 RSS_URL = "https://rss.app/feeds/ovnVPgCa3GSaK6Tm.xml"                  # <- сюда ваш RSS
 POLL_INTERVAL = 60  # интервал опроса в секундах (например 60)
 DB_PATH = "posted_items.db"
